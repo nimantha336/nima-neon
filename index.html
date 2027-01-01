@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Neon Dodger - Web Game</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #070b14;
+      color: #e6f1ff;
+      font-family: system-ui, -apple-system, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      gap: 12px;
+      padding: 16px;
+    }
+    .hud {
+      width: min(480px, 100%);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-weight: 700;
+      letter-spacing: 0.5px;
+      font-size: 15px;
+    }
+    .lives {
+      letter-spacing: 3px;
+      font-size: 17px;
+      min-width: 72px;
+      text-align: center;
+    }
+    canvas {
+      background: radial-gradient(circle at top, #121d33, #070b14 75%);
+      border: 2px solid #22d3ee;
+      border-radius: 12px;
+      box-shadow: 0 0 30px rgba(34, 211, 238, 0.2);
+      width: min(480px, 100%);
+      height: auto;
+      aspect-ratio: 3 / 4;
+      touch-action: none;
+    }
+    .hint {
+      font-size: 13px;
+      color: #94a3b8;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="hud">
+    <div>SCORE: <span id="score">0</span></div>
+    <div class="lives" id="lives">❤️❤️❤️</div>
+    <div>BEST: <span id="best">0</span></div>
+  </div>
+  <canvas id="game" width="480" height="640"></canvas>
+  <div class="hint">← → / A D / Mouse / Touch • Start / Restart: Click, Tap, or Space</div>
+
+  <script>
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+    const scoreEl = document.getElementById("score");
+    const bestEl = document.getElementById("best");
+    const livesEl = document.getElementById("lives");
+
+    let best = Number(localStorage.getItem("neon_dodger_best") || 0);
+    bestEl.textContent = best;
+
+    // Web Audio API Sound Effects
+    let audioCtx = null;
+    function ensureAudio() {
+      if (!audioCtx) {
+        audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      }
+      if (audioCtx.state === "suspended") {
+        audioCtx.resume();
+      }
+    }
+
+    function playTone(freq, endFreq, duration, type = "sine", vol = 0.08) {
+      if (!audioCtx) return;
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, now);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), now + duration);
+      gain.gain.setValueAtTime(vol, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+      osc.start(now);
+      osc.stop(now + duration);
+    }
+
+    function sfxStart() {
+      playTone(320, 640, 0.14, "triangle", 0.09);
+      setTimeout(() => playTone(520, 880, 0.16, "triangle", 0.08), 80);
+    }
+    function sfxScore() {
+      playTone(620, 860, 0.06, "sine", 0.035);
+    }
+    function sfxHit() {
+      playTone(180, 55, 0.22, "sawtooth", 0.12);
+    }
+    function sfxGameOver() {
+      playTone(260, 90, 0.35, "sawtooth", 0.1);
+      setTimeout(() => playTone(160, 48, 0.45, "square", 0.08), 160);
+    }
+
+    // Start / Retry Button bounds (in canvas coordinates)
+    const btn = { x: 140, y: 330, w: 200, h: 54 };
+
+    const keys = {};
+    let pointerX = null;
+
+    let state = "start"; // "start" | "playing" | "gameover"
+    let score = 0;
+    let lives = 3;
+    let speed = 2.6;
+    let spawnTimer = 0;
+    let invulnTimer = 0;
+    let shakeTimer = 0;
+    let player, enemies, stars;
+
+    function updateLivesUI() {
+      livesEl.textContent = "❤️".repeat(lives) + "🖤".repeat(3 - lives);
+    }
+
+    function initStars() {
+      stars = Array.from({ length: 45 }, () => ({
+        x: Math.random() * canvas.width,
+        y: Math.random() * canvas.height,
+        s: Math.random() * 2 + 0.6,
+        v: Math.random() * 1.5 + 0.6
+      }));
+    }
+
+    function resetGame() {
+      ensureAudio();
+      sfxStart();
+      state = "playing";
+      score = 0;
+      lives = 3;
+      speed = 2.6;
+      spawnTimer = 0;
+      invulnTimer = 0;
+      shakeTimer = 0;
+      scoreEl.textContent = 0;
+      updateLivesUI();
+
+      player = { x: canvas.width / 2, y: canvas.height - 65, r: 18 };
+      enemies = [];
+      if (!stars) initStars();
+    }
+
+    function isInsideBtn(cx, cy) {
+      return cx >= btn.x && cx <= btn.x + btn.w && cy >= btn.y && cy <= btn.y + btn.h;
+    }
+
+    function getCanvasCoords(clientX, clientY) {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: ((clientX - rect.left) / rect.width) * canvas.width,
+        y: ((clientY - rect.top) / rect.height) * canvas.height
+      };
+    }
+
+    window.addEventListener("keydown", (e) => {
+      keys[e.key.toLowerCase()] = true;
+      if ((state === "start" || state === "gameover") && (e.code === "Space" || e.key === "Enter")) {
+        e.preventDefault();
+        resetGame();
+      }
+    });
+    window.addEventListener("keyup", (e) => {
+      keys[e.key.toLowerCase()] = false;
+    });
+
+    canvas.addEventListener("pointerdown", (e) => {
+      ensureAudio();
+      const pos = getCanvasCoords(e.clientX, e.clientY);
+      if (state === "start" || state === "gameover") {
+        if (isInsideBtn(pos.x, pos.y) || state === "start") {
+          resetGame();
+        }
+        return;
+      }
+      pointerX = pos.x;
+    });
+    canvas.addEventListener("pointermove", (e) => {
+      if (state === "playing" && (e.buttons || e.pointerType === "touch")) {
+        pointerX = getCanvasCoords(e.clientX, e.clientY).x;
+      }
+    });
+    canvas.addEventListener("pointerup", () => { pointerX = null; });
+
+    function spawnEnemy() {
+      const r = Math.random() * 14 + 12;
+      enemies.push({
+        x: Math.random() * (canvas.width - r * 2) + r,
+        y: -r,
+        r,
+        vy: speed + Math.random() * 2.2,
+        rot: Math.random() * Math.PI * 2,
+        vr: (Math.random() - 0.5) * 0.08
+      });
+    }
+
+    function update() {
+      stars.forEach((st) => {
+        st.y += st.v * (state === "playing" ? 1 : 0.4);
+        if (st.y > canvas.height) {
+          st.y = 0;
+          st.x = Math.random() * canvas.width;
+        }
+      });
+
+      if (shakeTimer > 0) shakeTimer--;
+      if (state !== "playing") return;
+
+      if (invulnTimer > 0) invulnTimer--;
+
+      const moveSpeed = 6.2;
+      if (keys["arrowleft"] || keys["a"]) {
+        player.x -= moveSpeed;
+        pointerX = null;
+      }
+      if (keys["arrowright"] || keys["d"]) {
+        player.x += moveSpeed;
+        pointerX = null;
+      }
+      if (pointerX !== null) {
+        player.x += (pointerX - player.x) * 0.22;
+      }
+
+      player.x = Math.max(player.r + 6, Math.min(canvas.width - player.r - 6, player.x));
+
+      spawnTimer++;
+      const spawnInterval = Math.max(14, 34 - Math.floor(score / 12));
+      if (spawnTimer >= spawnInterval) {
+        spawnTimer = 0;
+        spawnEnemy();
+      }
+
+      for (let i = enemies.length - 1; i >= 0; i--) {
+        const en = enemies[i];
+        en.y += en.vy;
+        en.rot += en.vr;
+
+        const dx = en.x - player.x;
+        const dy = en.y - player.y;
+        if (Math.hypot(dx, dy) < en.r + player.r - 4) {
+          if (invulnTimer === 0) {
+            enemies.splice(i, 1);
+            lives--;
+            updateLivesUI();
+            shakeTimer = 14;
+            invulnTimer = 90; // ~1.5s blink immunity after hit
+
+            if (lives <= 0) {
+              state = "gameover";
+              sfxGameOver();
+              if (score > best) {
+                best = score;
+                localStorage.setItem("neon_dodger_best", best);
+                bestEl.textContent = best;
+              }
+            } else {
+              sfxHit();
+            }
+            continue;
+          }
+        }
+
+        if (en.y - en.r > canvas.height) {
+          enemies.splice(i, 1);
+          score++;
+          scoreEl.textContent = score;
+          speed = Math.min(8.5, 2.6 + score * 0.04);
+          if (score % 5 === 0) sfxScore();
+        }
+      }
+    }
+
+    function drawButton(label) {
+      ctx.fillStyle = "#22d3ee";
+      ctx.beginPath();
+      ctx.roundRect(btn.x, btn.y, btn.w, btn.h, 12);
+      ctx.fill();
+      ctx.fillStyle = "#070b14";
+      ctx.font = "bold 20px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, btn.x + btn.w / 2, btn.y + btn.h / 2 + 1);
+      ctx.textBaseline = "alphabetic";
+    }
+
+    function draw() {
+      ctx.save();
+      if (shakeTimer > 0) {
+        const mag = shakeTimer * 0.5;
+        ctx.translate((Math.random() - 0.5) * mag * 2, (Math.random() - 0.5) * mag * 2);
+      }
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      // Stars
+      ctx.fillStyle = "rgba(255,255,255,0.7)";
+      stars.forEach((st) => {
+        ctx.beginPath();
+        ctx.arc(st.x, st.y, st.s, 0, Math.PI * 2);
+        ctx.fill();
+      });
+
+      if (state === "playing" || state === "gameover") {
+        // Player (blinks while invulnerable)
+        if (invulnTimer === 0 || Math.floor(invulnTimer / 6) % 2 === 0) {
+          ctx.save();
+          ctx.translate(player.x, player.y);
+          ctx.fillStyle = "#22d3ee";
+          ctx.beginPath();
+          ctx.moveTo(0, -player.r - 6);
+          ctx.lineTo(player.r, player.r);
+          ctx.lineTo(0, player.r - 6);
+          ctx.lineTo(-player.r, player.r);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // Enemies (asteroids)
+        enemies.forEach((en) => {
+          ctx.save();
+          ctx.translate(en.x, en.y);
+          ctx.rotate(en.rot);
+          ctx.strokeStyle = "#fb7185";
+          ctx.fillStyle = "rgba(251, 113, 133, 0.2)";
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          for (let i = 0; i < 6; i++) {
+            const a = (i / 6) * Math.PI * 2;
+            const rad = en.r * (i % 2 === 0 ? 1 : 0.76);
+            const x = Math.cos(a) * rad;
+            const y = Math.sin(a) * rad;
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+          }
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+          ctx.restore();
+        });
+      }
+
+      if (state === "start") {
+        ctx.fillStyle = "rgba(7, 11, 20, 0.55)";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#22d3ee";
+        ctx.font = "bold 44px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("NEON DODGER", canvas.width / 2, 235);
+        ctx.fillStyle = "#cbd5e1";
+        ctx.font = "16px system-ui, sans-serif";
+        ctx.fillText("Dodge asteroids • 3 lives • Beat your best!", canvas.width / 2, 278);
+        drawButton("START GAME");
+      }
+
+      if (state === "gameover") {
+        ctx.fillStyle = "rgba(7, 11, 20, 0.78)";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#ffffff";
+        ctx.font = "bold 38px system-ui, sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("GAME OVER", canvas.width / 2, 245);
+        ctx.font = "20px system-ui, sans-serif";
+        ctx.fillStyle = "#22d3ee";
+        ctx.fillText(`Score: ${score}  •  Best: ${best}`, canvas.width / 2, 290);
+        drawButton("PLAY AGAIN");
+      }
+
+      ctx.restore();
+    }
+
+    function loop() {
+      update();
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    initStars();
+    updateLivesUI();
+    loop();
+  </script>
+</body>
+</html>
